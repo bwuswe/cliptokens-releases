@@ -1,0 +1,45 @@
+name: Publish verified Linux 0.1.0 preview
+on:
+  push:
+    branches: [main]
+    paths: ['linux/0.1.0/**', '.github/workflows/linux-0.1.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-0.1.0-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'bwuswe/cliptokens-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify exact Linux CI artifact and publish a separate release
+        working-directory: linux/0.1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: bwuswe/cliptokens-releases
+        run: |
+          set -euo pipefail
+          echo '0ab23cae42f80172e4bc770882f145308e00b7db9fb3806003188d345b08f6c3  Wreplay-Linux-0.1.0.tar.gz' | sha256sum -c -
+          sha256sum -c Wreplay-Linux-0.1.0.tar.gz.sha256
+          gh release create linux-v0.1.0 Wreplay-Linux-0.1.0.tar.gz Wreplay-Linux-0.1.0.tar.gz.sha256 --draft --latest=false --title "Wreplay Lite Linux 0.1.0" --notes "Agent capture preview. X11 video-only CLI, up to five minutes of local rolling history, and event-labeled MP4 exports. Requires Python 3.9+ and distro FFmpeg/ffprobe (x11grab and libx264). Native Wayland, audio, voice and Studio editing are not supported. Tested on Ubuntu 24.04 x86_64 with synthetic and Xvfb capture, playable MP4 export, buffer retention and cleanup."
+          release_id=$(gh api --paginate repos/$GH_REPO/releases --jq '.[] | select(.tag_name=="linux-v0.1.0" and .draft==true) | .id')
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          assets=$(gh api "repos/$GH_REPO/releases/$release_id")
+          test "$(jq '.assets | length' <<< "$assets")" = 2
+          mkdir verify
+          for file in Wreplay-Linux-0.1.0.tar.gz Wreplay-Linux-0.1.0.tar.gz.sha256; do
+            id=$(jq -r --arg name "$file" '.assets[] | select(.name==$name and .state=="uploaded") | .id' <<< "$assets")
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "verify/$file"
+            cmp "$file" "verify/$file"
+          done
+          (cd verify && sha256sum -c Wreplay-Linux-0.1.0.tar.gz.sha256)
+          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false -f make_latest=false --silent
