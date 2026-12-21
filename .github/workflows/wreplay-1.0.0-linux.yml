@@ -1,0 +1,95 @@
+name: Verify and publish Wreplay Linux CLI 1.0.0
+on:
+  pull_request:
+    paths: ['wreplay/1.0.0/*linux*', '.github/workflows/wreplay-1.0.0-linux.yml']
+  push:
+    branches: [main]
+    paths: ['wreplay/1.0.0/*linux*', '.github/workflows/wreplay-1.0.0-linux.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wreplay-linux-1-0-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  ARCHIVE: Wreplay-1.0.0-linux-x64.tar.gz
+  DIGEST: c497d4685a9518997e1c3a45348aed2eba9eb53e119a08a4c9adef80c928a21e
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg xvfb xauth
+      - name: Verify archive and test the portable executable against a private X11 display
+        working-directory: wreplay/1.0.0
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | cmp - "$ARCHIVE.sha256"
+          sha256sum --check --strict "$ARCHIVE.sha256"
+          tar -xzf "$ARCHIVE"
+          export WREPLAY_STATE_DIR="$RUNNER_TEMP/isolated"
+          export CLI="$PWD/Wreplay-1.0.0-linux-x64/wreplay"
+          "$CLI" --version | jq -e '.version=="1.0.0"'
+          "$CLI" device | jq -e '.deviceId | test("^[a-f0-9]{64}$")' >/dev/null
+          "$CLI" license | jq -e '.licensed==false'
+          xvfb-run -a -s '-screen 0 800x600x24' bash -euo pipefail <<'CHECK'
+          cd "$RUNNER_TEMP"
+          trap '"$CLI" stop || true' EXIT
+          "$CLI" start --source "$DISPLAY" --history 6 | jq -e '.recording and (.audio==false)'
+          sleep 4
+          "$CLI" status | jq -e '.availableSeconds>=4 and .availableSeconds<=6'
+          "$CLI" save --seconds 4 --timeline "Browser" --event "repro" --request-id run1 > saved.json
+          jq -e '.watermarked and .completeHistory and .durationSeconds>=3.9 and .durationSeconds<4.2' saved.json
+          "$CLI" save --seconds 4 --timeline "Browser" --event "repro" --request-id run1 | cmp - saved.json
+          "$CLI" save --seconds 3 --timeline "IDE" --event "recovery"
+          "$CLI" stop | jq -e '.unsavedHistoryDeleted'
+          test -z "$(find "$WREPLAY_STATE_DIR" -name 'part-*.mp4' -print -quit)"
+          "$CLI" export-all > batch.json
+          jq -e '(.timelines|length)==2 and all(.timelines[]; .clipCount==1)' batch.json
+          while read -r clip; do
+            ffprobe -v error -show_streams -of json "$clip" | jq -e '(.streams|length)==1 and .streams[0].codec_name=="h264" and .streams[0].width==800'
+            ffmpeg -nostdin -v error -xerror -i "$clip" -f null -
+          done < <(jq -r '.timelines[].path' batch.json)
+          CHECK
+  publish:
+    if: github.repository == 'bwuswe/cliptokens-releases' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stage and recheck the exact tested package before publishing
+        working-directory: wreplay/1.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=wreplay-v1.0.0
+          printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | cmp - "$ARCHIVE.sha256"
+          sha256sum --check --strict "$ARCHIVE.sha256"
+          gh release create "$tag" "$ARCHIVE" "$ARCHIVE.sha256" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title 'Wreplay CLI 1.0.0 • Native preview' \
+            --notes 'Linux x64 preview for Ubuntu 24.04 with X11. Extract the whole archive and read README.md and CAPTURE.md. Install FFmpeg with libx264 and ffprobe separately. Video only, local capture, watermark included. Native Wayland is unsupported. Windows and macOS packages are pending separate verification. No purchase required. This release is separate from ClipTokens Studio.'
+          rid=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name=="wreplay-v1.0.0" and .draft==true) | .id')
+          [[ "$rid" =~ ^[0-9]+$ ]]
+          metadata=$(gh api "repos/$GH_REPO/releases/$rid")
+          jq -e --arg target "$GITHUB_SHA" '.draft and .prerelease and .target_commitish==$target and (.assets|length)==2' <<< "$metadata" >/dev/null
+          mkdir verify
+          for file in "$ARCHIVE" "$ARCHIVE.sha256"; do
+            id=$(jq -r --arg name "$file" '.assets[] | select(.name==$name and .state=="uploaded") | .id' <<< "$metadata")
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "verify/$file"
+            cmp "$file" "verify/$file"
+          done
+          (cd verify && sha256sum --strict --check "$ARCHIVE.sha256")
+          gh api --method PATCH "repos/$GH_REPO/releases/$rid" -F draft=false -F prerelease=true -f make_latest=false --silent
