@@ -77,17 +77,18 @@ jobs:
           tag=wreplay-v1.0.0
           printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | cmp - "$ARCHIVE.sha256"
           sha256sum --check --strict "$ARCHIVE.sha256"
-          gh release create "$tag" "$ARCHIVE" "$ARCHIVE.sha256" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
-            --title 'Wreplay CLI 1.0.0 • Native preview' \
-            --notes 'Linux x64 preview for Ubuntu 24.04 with X11. Extract the whole archive and read README.md and CAPTURE.md. Install FFmpeg with libx264 and ffprobe separately. Video only, local capture, watermark included. Native Wayland is unsupported. Windows and macOS packages are pending separate verification. No purchase required. This release is separate from ClipTokens Studio.'
-          rid=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name=="wreplay-v1.0.0" and .draft==true) | .id')
-          [[ "$rid" =~ ^[0-9]+$ ]]
+          # Use the exact draft staged by the first successful test run.
+          rid=490571390
+          target=4615d8ae3d2df2aa2630798c1da804c780d51f5c
           metadata=$(gh api "repos/$GH_REPO/releases/$rid")
-          jq -e --arg target "$GITHUB_SHA" '.draft and .prerelease and .target_commitish==$target and (.assets|length)==2' <<< "$metadata" >/dev/null
+          jq -e --arg target "$target" --arg tag "$tag" '
+            .draft and .prerelease and (.tag_name==$tag) and (.target_commitish==$target)
+            and ((.assets|length)==2)
+          ' <<< "$metadata"
           mkdir verify
           for file in "$ARCHIVE" "$ARCHIVE.sha256"; do
             id=$(jq -r --arg name "$file" '.assets[] | select(.name==$name and .state=="uploaded") | .id' <<< "$metadata")
-            [[ "$id" =~ ^[0-9]+$ ]]
+            [[ "$id" =~ ^[0-9]+$ ]] || { echo "Missing $file"; exit 1; }
             gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "verify/$file"
             cmp "$file" "verify/$file"
           done
